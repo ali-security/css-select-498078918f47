@@ -29,7 +29,10 @@ export function compileGeneralSelector<Node, ElementNode extends Node>(
     selector: InternalSelector,
     options: InternalOptions<Node, ElementNode>,
     context: Node[] | undefined,
-    compileToken: CompileToken<Node, ElementNode>
+    compileToken: CompileToken<Node, ElementNode>,
+    hasExpensiveSubselector: boolean,
+    hasTraversal: boolean,
+    isContextDependent: boolean
 ): CompiledQuery<ElementNode> {
     const { adapter, equals } = options;
 
@@ -144,13 +147,62 @@ export function compileGeneralSelector<Node, ElementNode extends Node>(
             };
         }
         case SelectorType.Sibling: {
-            return function sibling(elem: ElementNode): boolean {
+            const sibling = function sibling(elem: ElementNode): boolean {
                 const siblings = adapter.getSiblings(elem);
 
                 for (let i = 0; i < siblings.length; i++) {
                     const currentSibling = siblings[i];
                     if (equals(elem, currentSibling)) break;
                     if (adapter.isTag(currentSibling) && next(currentSibling)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+            /*
+             * Cached results are only valid while the query context stays the
+             * same. Rather than track it, skip the cache when the selector may
+             * read the context: through `:scope` (also the one `:has()` adds)
+             * or a user-defined alias.
+             */
+            if (
+                !(hasExpensiveSubselector || hasTraversal) ||
+                isContextDependent ||
+                options.cacheResults === false ||
+                typeof WeakMap === "undefined"
+            ) {
+                return sibling;
+            }
+
+            const siblingMatchCache = new WeakMap<object, boolean>();
+            return function cachedSibling(elem: ElementNode): boolean {
+                // Adapters may use primitives as nodes, which can't be cached.
+                if (typeof elem !== "object") {
+                    return sibling(elem);
+                }
+
+                const siblings = adapter.getSiblings(elem);
+
+                for (let i = 0; i < siblings.length; i++) {
+                    const currentSibling = siblings[i];
+                    if (equals(elem, currentSibling)) break;
+                    if (!adapter.isTag(currentSibling)) continue;
+
+                    let cached = siblingMatchCache.get(
+                        // @ts-expect-error `ElementNode` is not extending object
+                        currentSibling
+                    );
+                    if (cached === undefined) {
+                        cached = next(currentSibling);
+                        siblingMatchCache.set(
+                            // @ts-expect-error `ElementNode` is not extending object
+                            currentSibling,
+                            cached
+                        );
+                    }
+                    if (cached) {
                         return true;
                     }
                 }

@@ -1,6 +1,6 @@
 import { parse, Selector, SelectorType } from "css-what";
 import boolbase from "boolbase";
-import sortRules, { isTraversal } from "./sort.js";
+import sortRules, { getProcedure, isTraversal } from "./sort.js";
 import { compileGeneralSelector } from "./general.js";
 import {
     ensureIsTag,
@@ -43,6 +43,28 @@ function includesScopePseudo(t: InternalSelector): boolean {
         (t.name === "scope" ||
             (Array.isArray(t.data) &&
                 t.data.some((data) => data.some(includesScopePseudo))))
+    );
+}
+
+/**
+ * Check whether a token may read the query context: `:scope`, also when it
+ * is nested or hidden behind a user-defined alias.
+ *
+ * @param t Selector token under inspection.
+ * @param pseudos User-defined pseudo-classes, which may be aliases.
+ */
+function canReadContext(
+    t: InternalSelector,
+    pseudos: Record<string, unknown> | undefined
+): boolean {
+    return (
+        t.type === SelectorType.Pseudo &&
+        (t.name === "scope" ||
+            (!!pseudos && typeof pseudos[t.name] === "string") ||
+            (Array.isArray(t.data) &&
+                t.data.some((data) =>
+                    data.some((token) => canReadContext(token, pseudos))
+                )))
     );
 }
 
@@ -138,7 +160,8 @@ export function compileToken<Node, ElementNode extends Node>(
             return compileRules<Node, ElementNode>(
                 rules,
                 options,
-                finalContext
+                finalContext,
+                isArrayContext
             );
         })
         .reduce(reduceRules, boolbase.falseFunc);
@@ -151,21 +174,45 @@ export function compileToken<Node, ElementNode extends Node>(
 function compileRules<Node, ElementNode extends Node>(
     rules: InternalSelector[],
     options: InternalOptions<Node, ElementNode>,
-    context?: Node[]
+    context: Node[] | undefined,
+    isArrayContext: boolean
 ): CompiledQuery<ElementNode> {
-    return rules.reduce<CompiledQuery<ElementNode>>(
-        (previous, rule) =>
-            previous === boolbase.falseFunc
-                ? boolbase.falseFunc
-                : compileGeneralSelector(
-                      previous,
-                      rule,
-                      options,
-                      context,
-                      compileToken
-                  ),
-        options.rootFunc ?? boolbase.trueFunc
-    );
+    let next: CompiledQuery<ElementNode> =
+        options.rootFunc ?? boolbase.trueFunc;
+    let hasExpensiveSubselector = false;
+    let hasTraversal = false;
+    /*
+     * A single context node is wrapped in an array that nothing else can
+     * reach, so it never changes. An array context can change between calls
+     * (`:has` swaps in the element it checks, and users may re-use a compiled
+     * query), so selectors that read it must not reuse cached results.
+     */
+    const isContextDependent =
+        isArrayContext &&
+        rules.some((rule) => canReadContext(rule, options.pseudos));
+
+    for (const rule of rules) {
+        if (next === boolbase.falseFunc) break;
+
+        next = compileGeneralSelector(
+            next,
+            rule,
+            options,
+            context,
+            compileToken,
+            hasExpensiveSubselector,
+            hasTraversal,
+            isContextDependent
+        );
+
+        hasTraversal ||= isTraversal(rule);
+
+        if (getProcedure(rule) === 0) {
+            hasExpensiveSubselector = true;
+        }
+    }
+
+    return next;
 }
 
 function reduceRules<Node, ElementNode extends Node>(
